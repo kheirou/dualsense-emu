@@ -44,7 +44,10 @@ fn main() -> eframe::Result {
         .open(std::env::temp_dir().join("DualSenseEmu.lock"))
         .ok()
         .filter(|f| f.try_lock().is_ok());
-    let Some(lock) = lock else { return Ok(()) };
+    let Some(lock) = lock else {
+        let _ = std::fs::write(std::env::temp_dir().join(tray::SHOW_TRIGGER), b"1");
+        return Ok(());
+    };
 
     std::thread::spawn(update_in_background);
 

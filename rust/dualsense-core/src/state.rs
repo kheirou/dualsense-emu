@@ -48,6 +48,13 @@ pub enum ChargeState {
     Full,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioState {
+    pub headphones: bool,
+    pub mic: bool,
+    pub mic_muted: bool,
+}
+
 /// Sticks/triggers 0-255 (sticks centre at 128, up = 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DualSenseState {

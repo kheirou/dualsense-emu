@@ -8,6 +8,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+pub const SHOW_TRIGGER: &str = "DualSenseEmu.show";
 
 pub fn icon_rgba() -> (Vec<u8>, u32, u32) {
     let img = image::load_from_memory(ICON_PNG)
@@ -17,7 +18,7 @@ pub fn icon_rgba() -> (Vec<u8>, u32, u32) {
     (img.into_raw(), w, h)
 }
 
-fn show_window(ctx: &egui::Context) {
+pub fn show_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

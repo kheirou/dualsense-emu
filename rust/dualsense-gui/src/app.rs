@@ -137,6 +137,8 @@ pub struct App {
     remap_sel: DsButton,
     hex_text: String,
     hide: HideUi,
+    hidhide_installed: Arc<AtomicBool>,
+    hidhide_on: Arc<AtomicBool>,
     startup_on: bool,
     vigem_note: Option<String>,
     tx: Sender<Msg>,
@@ -170,17 +172,39 @@ impl App {
 
         let exiting = Arc::new(AtomicBool::new(false));
         let quit_status = Arc::new(AtomicBool::new(false));
+        let hidhide_installed = Arc::new(AtomicBool::new(hidhide::is_installed()));
+        let hidhide_on = Arc::new(AtomicBool::new(false));
         // keeps status.json fresh even while the window is hidden in the tray
         let status_thread = {
             let (emu, status, quit) = (emu.clone(), status.clone(), quit_status.clone());
+            let (hh_installed, hh_on) = (hidhide_installed.clone(), hidhide_on.clone());
+            let ctx_status = ctx.clone();
+            let show_trigger = std::env::temp_dir().join(crate::tray::SHOW_TRIGGER);
             std::thread::spawn(move || {
                 let mut last = String::new();
                 while !quit.load(Relaxed) {
-                    let state = status.lock().unwrap_or_else(|e| e.into_inner()).state;
-                    let json = status_file::to_json(
-                        state,
+                    if show_trigger.is_file() {
+                        let _ = std::fs::remove_file(&show_trigger);
+                        crate::tray::show_window(&ctx_status);
+                    }
+                    let st = status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let extra = status_file::StatusExtra {
+                        model: emu.model(),
+                        hidhide_installed: hh_installed.load(Relaxed),
+                        hidhide_on: hh_on.load(Relaxed),
+                        poll_hz: emu.poll_hz(),
+                        connected_since: emu.connected_since(),
+                        audio: emu.audio(),
+                        rumble: emu.is_rumbling(),
+                        message: emu.last_message().or_else(|| {
+                            (!st.message.trim().is_empty()).then_some(st.message.clone())
+                        }),
+                    };
+                    let json = status_file::to_json_extended(
+                        st.state,
                         emu.transport(),
                         emu.latest().map(|s| s.ds).as_ref(),
+                        &extra,
                     );
                     if json != last {
                         status_file::write(&json, None);
@@ -192,7 +216,7 @@ impl App {
         };
 
         let (tx, rx) = channel();
-        spawn_hide_state(&tx, &ctx);
+        spawn_hide_state(&tx, &ctx, &hidhide_installed, &hidhide_on);
         let hex_text = profile.lightbar.clone().unwrap_or_default();
         let (rgba, w, h) = crate::tray::icon_rgba();
         let icon = ctx.load_texture(
@@ -211,11 +235,13 @@ impl App {
             remap_sel: DsButton::Cross,
             hex_text,
             hide: HideUi {
-                installed: hidhide::is_installed(),
+                installed: hidhide_installed.load(Relaxed),
                 on: false,
                 busy: false,
                 text: String::new(),
             },
+            hidhide_installed,
+            hidhide_on,
             startup_on: startup_enabled(),
             vigem_note: None,
             tx,
@@ -238,11 +264,15 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::HideState { installed, on } => {
+                    self.hidhide_installed.store(installed, Relaxed);
+                    self.hidhide_on.store(on, Relaxed);
                     self.hide.installed = installed;
                     self.hide.on = on;
                     self.hide.text = hide_text(installed, on);
                 }
                 Msg::HideDone { ok, installed, on } => {
+                    self.hidhide_installed.store(installed, Relaxed);
+                    self.hidhide_on.store(on, Relaxed);
                     self.hide.busy = false;
                     self.hide.installed = installed;
                     self.hide.on = on;
@@ -253,6 +283,8 @@ impl App {
                     };
                 }
                 Msg::HidHideInstalled { ok, installed, on } => {
+                    self.hidhide_installed.store(installed, Relaxed);
+                    self.hidhide_on.store(on, Relaxed);
                     self.hide.busy = false;
                     self.hide.installed = installed;
                     self.hide.on = on;
@@ -809,6 +841,8 @@ impl App {
                     self.hide.busy = true;
                     self.hide.text = "Waiting for admin approval (UAC)...".into();
                     let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                    let (hh_installed, hh_on) =
+                        (self.hidhide_installed.clone(), self.hidhide_on.clone());
                     std::thread::spawn(move || {
                         // whitelist the process that reads the pad: this exe
                         let exe = std::env::current_exe()
@@ -816,10 +850,13 @@ impl App {
                             .unwrap_or_default();
                         let ok = hidhide::set_hidden(on, &exe);
                         let installed = hidhide::is_installed();
+                        let cloak = installed && hidhide::is_cloak_on();
+                        hh_installed.store(installed, Relaxed);
+                        hh_on.store(cloak, Relaxed);
                         let _ = tx.send(Msg::HideDone {
                             ok,
                             installed,
-                            on: installed && hidhide::is_cloak_on(),
+                            on: cloak,
                         });
                         ctx.request_repaint();
                     });
@@ -839,13 +876,17 @@ impl App {
             self.hide.busy = true;
             self.hide.text = "Installing HidHide (approve the prompts)...".into();
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            let (hh_installed, hh_on) = (self.hidhide_installed.clone(), self.hidhide_on.clone());
             std::thread::spawn(move || {
                 let ok = hidhide::install(hidhide::HIDHIDE_PACKAGE);
                 let installed = hidhide::is_installed();
+                let cloak = installed && hidhide::is_cloak_on();
+                hh_installed.store(installed, Relaxed);
+                hh_on.store(cloak, Relaxed);
                 let _ = tx.send(Msg::HidHideInstalled {
                     ok,
                     installed,
-                    on: installed && hidhide::is_cloak_on(),
+                    on: cloak,
                 });
                 ctx.request_repaint();
             });
@@ -1333,14 +1374,20 @@ fn style(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Light, v);
 }
 
-fn spawn_hide_state(tx: &Sender<Msg>, ctx: &egui::Context) {
+fn spawn_hide_state(
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+    hh_installed: &Arc<AtomicBool>,
+    hh_on: &Arc<AtomicBool>,
+) {
     let (tx, ctx) = (tx.clone(), ctx.clone());
+    let (hh_installed, hh_on) = (hh_installed.clone(), hh_on.clone());
     std::thread::spawn(move || {
         let installed = hidhide::is_installed();
-        let _ = tx.send(Msg::HideState {
-            installed,
-            on: installed && hidhide::is_cloak_on(),
-        });
+        let on = installed && hidhide::is_cloak_on();
+        hh_installed.store(installed, Relaxed);
+        hh_on.store(on, Relaxed);
+        let _ = tx.send(Msg::HideState { installed, on });
         ctx.request_repaint();
     });
 }
