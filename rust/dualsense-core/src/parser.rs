@@ -1,6 +1,6 @@
 //! Parses DualSense input reports (USB 0x01, Bluetooth 0x31).
 
-use crate::state::{ds, ChargeState, DualSenseState};
+use crate::state::{ds, AudioState, ChargeState, DualSenseState};
 
 pub const USB_REPORT_ID: u8 = 0x01;
 pub const BT_REPORT_ID: u8 = 0x31;
@@ -8,6 +8,7 @@ const USB_MIN_LENGTH: usize = 11;
 const BT_MIN_LENGTH: usize = 12;
 /// Battery/charge byte, relative to the first axis byte (hid-playstation layout).
 const STATUS_OFFSET: usize = 52;
+const AUDIO_STATUS_OFFSET: usize = STATUS_OFFSET + 1;
 
 pub fn try_parse(report: &[u8]) -> Option<DualSenseState> {
     let o = match *report.first()? {
@@ -75,5 +76,68 @@ pub fn parse_battery(status: u8) -> (i32, ChargeState) {
         1 => ((level * 10 + 5).min(100), ChargeState::Charging),
         2 => (100, ChargeState::Full),
         _ => (-1, ChargeState::Unknown),
+    }
+}
+
+/// Parses headset/mic flags from DualSense `status[1]` (`hid-playstation` DS_STATUS1_*).
+pub fn parse_audio(report: &[u8]) -> Option<AudioState> {
+    let o = match *report.first()? {
+        USB_REPORT_ID if report.len() >= USB_MIN_LENGTH => 1,
+        BT_REPORT_ID if report.len() >= BT_MIN_LENGTH => 2,
+        _ => return None,
+    };
+    let &b = report.get(o + AUDIO_STATUS_OFFSET)?;
+    Some(AudioState {
+        headphones: b & 0x01 != 0,
+        mic: b & 0x02 != 0,
+        mic_muted: b & 0x04 != 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_flags_usb_and_bt() {
+        let mut usb = vec![0u8; 64];
+        usb[0] = USB_REPORT_ID;
+        for (byte, hp, mic, muted) in [
+            (0x00, false, false, false),
+            (0x01, true, false, false),
+            (0x02, false, true, false),
+            (0x04, false, false, true),
+            (0x07, true, true, true),
+        ] {
+            usb[1 + AUDIO_STATUS_OFFSET] = byte;
+            assert_eq!(
+                parse_audio(&usb),
+                Some(AudioState {
+                    headphones: hp,
+                    mic,
+                    mic_muted: muted,
+                })
+            );
+        }
+
+        let mut bt = vec![0u8; 78];
+        bt[0] = BT_REPORT_ID;
+        bt[2 + AUDIO_STATUS_OFFSET] = 0x05;
+        assert_eq!(
+            parse_audio(&bt),
+            Some(AudioState {
+                headphones: true,
+                mic: false,
+                mic_muted: true,
+            })
+        );
+    }
+
+    #[test]
+    fn audio_short_or_unknown_report_returns_none() {
+        assert_eq!(parse_audio(&[]), None);
+        assert_eq!(parse_audio(&[0x02; 64]), None);
+        assert_eq!(parse_audio(&[USB_REPORT_ID; 20]), None);
+        assert_eq!(parse_audio(&[BT_REPORT_ID; 20]), None);
     }
 }

@@ -3,18 +3,19 @@
 
 use dualsense_core::mapper::{map, X360State};
 use dualsense_core::output::{build, resolve, resolve_leds, Rgb};
-use dualsense_core::parser::try_parse;
+use dualsense_core::parser::{parse_audio, try_parse};
 use dualsense_core::profile::MapProfile;
-use dualsense_core::state::DualSenseState;
+use dualsense_core::state::{AudioState, DualSenseState};
 use hidapi::{BusType, HidApi, HidDevice};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vigem_client::{Client, Error as VigemError, TargetId, XButtons, XGamepad, Xbox360Wired};
 
 const SONY_VID: u16 = 0x054C;
-const DUALSENSE_PIDS: [u16; 2] = [0x0CE6, 0x0DF2]; // DualSense, DualSense Edge
+const DUALSENSE_EDGE_PID: u16 = 0x0DF2;
+const DUALSENSE_PIDS: [u16; 2] = [0x0CE6, DUALSENSE_EDGE_PID]; // DualSense, DualSense Edge
 const USB_INPUT_LENGTH: usize = 64;
 const BT_INPUT_LENGTH: usize = 78;
 const BT_ENABLE_FEATURE_ID: u8 = 0x05; // reading it switches Bluetooth to the full 0x31 report
@@ -35,6 +36,12 @@ pub enum Transport {
     None,
     Usb,
     Bluetooth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadModel {
+    DualSense,
+    DualSenseEdge,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +70,10 @@ struct Shared {
     profile: RwLock<MapProfile>,
     latest: Mutex<Option<Snapshot>>,
     transport: Mutex<Transport>,
+    model: Mutex<Option<PadModel>>,
+    audio: Mutex<Option<AudioState>>,
+    connected_since: Mutex<Option<u64>>,
+    poll_hz: AtomicU32,
     last_status: Mutex<Option<EmuStatus>>,
     on_status: Box<dyn Fn(&EmuStatus) + Send + Sync>,
     emulating: AtomicBool,
@@ -107,6 +118,10 @@ impl EmulatorService {
             profile: RwLock::new(profile),
             latest: Mutex::new(None),
             transport: Mutex::new(Transport::None),
+            model: Mutex::new(None),
+            audio: Mutex::new(None),
+            connected_since: Mutex::new(None),
+            poll_hz: AtomicU32::new(0),
             last_status: Mutex::new(None),
             on_status: Box::new(on_status),
             emulating: AtomicBool::new(false),
@@ -152,6 +167,34 @@ impl EmulatorService {
     /// How the pad is connected right now (None while no pad is read).
     pub fn transport(&self) -> Transport {
         *lock(&self.shared.transport)
+    }
+
+    pub fn model(&self) -> Option<PadModel> {
+        *lock(&self.shared.model)
+    }
+
+    pub fn audio(&self) -> Option<AudioState> {
+        *lock(&self.shared.audio)
+    }
+
+    pub fn connected_since(&self) -> Option<u64> {
+        *lock(&self.shared.connected_since)
+    }
+
+    pub fn poll_hz(&self) -> Option<u32> {
+        let hz = self.shared.poll_hz.load(Relaxed);
+        (hz > 0).then_some(hz)
+    }
+
+    pub fn is_rumbling(&self) -> bool {
+        self.shared.rumble.load(Relaxed) != 0
+    }
+
+    pub fn last_message(&self) -> Option<String> {
+        lock(&self.shared.last_status)
+            .as_ref()
+            .map(|s| s.message.clone())
+            .filter(|m| !m.is_empty())
     }
 
     pub fn profile(&self) -> MapProfile {
@@ -297,6 +340,16 @@ fn run_once(shared: &Arc<Shared>, pad: &mut Option<VirtualPad>) -> Result<(), Ru
     } else {
         Transport::Usb
     };
+    *lock(&shared.model) = Some(if info.product_id() == DUALSENSE_EDGE_PID {
+        PadModel::DualSenseEdge
+    } else {
+        PadModel::DualSense
+    });
+    *lock(&shared.connected_since) = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    shared.poll_hz.store(0, Relaxed);
     let result = (|| {
         if bluetooth {
             let mut feature = [0u8; BT_FEATURE_LENGTH];
@@ -310,6 +363,10 @@ fn run_once(shared: &Arc<Shared>, pad: &mut Option<VirtualPad>) -> Result<(), Ru
     }
     *lock(&shared.latest) = None;
     *lock(&shared.transport) = Transport::None;
+    *lock(&shared.model) = None;
+    *lock(&shared.audio) = None;
+    *lock(&shared.connected_since) = None;
+    shared.poll_hz.store(0, Relaxed);
     result
 }
 
@@ -349,6 +406,8 @@ fn read_loop(
         let _ = dev.write(&report); // pad vanished; the read loop notices and reconnects
     };
     shared.resend.store(true, Relaxed); // applies the lightbar colour right away
+    let mut rate_start = Instant::now();
+    let mut rate_frames = 0u32;
     while !shared.stop.load(Relaxed) {
         let n = dev
             .read_timeout(&mut buf, READ_TIMEOUT_MS)
@@ -359,6 +418,17 @@ fn read_loop(
         let Some(ds) = try_parse(&buf[..n]) else {
             continue;
         };
+        *lock(&shared.audio) = parse_audio(&buf[..n]);
+        rate_frames += 1;
+        let elapsed = rate_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let raw = (f64::from(rate_frames) / elapsed.as_secs_f64()).round() as u32;
+            // Quantize >=10 Hz to nearest 5 Hz so ±1 Hz jitter doesn't rewrite status.json every second.
+            let hz = if raw >= 10 { ((raw + 2) / 5) * 5 } else { raw };
+            shared.poll_hz.store(hz, Relaxed);
+            rate_start = Instant::now();
+            rate_frames = 0;
+        }
         let (x, look) = {
             let profile = shared.profile.read().unwrap_or_else(|e| e.into_inner());
             (
