@@ -18,6 +18,15 @@ pub fn icon_rgba() -> (Vec<u8>, u32, u32) {
     (img.into_raw(), w, h)
 }
 
+pub fn tray_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let img = image::load_from_memory(ICON_PNG)
+        .expect("embedded icon is a valid PNG")
+        .into_rgba8();
+    let resized = image::imageops::resize(&img, 32, 32, image::imageops::FilterType::Lanczos3);
+    let (w, h) = resized.dimensions();
+    (resized.into_raw(), w, h)
+}
+
 pub fn show_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -42,7 +51,7 @@ pub fn create(ctx: &egui::Context, exiting: Arc<AtomicBool>) -> Option<TrayIcon>
     let show = MenuItem::with_id("show", "Show window", true, None);
     let exit = MenuItem::with_id("exit", "Exit", true, None);
     menu.append_items(&[&show, &exit]).ok()?;
-    let (rgba, w, h) = icon_rgba();
+    let (rgba, w, h) = tray_icon_rgba();
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)

@@ -2,6 +2,7 @@
 
 mod app;
 mod padview;
+mod prefs;
 mod tray;
 
 use eframe::egui;
@@ -52,11 +53,14 @@ fn main() -> eframe::Result {
     std::thread::spawn(update_in_background);
 
     let tray_only = std::env::args().any(|a| a == "--tray");
+    let prefs_path = prefs::UiPrefs::default_path();
+    let ui_prefs = prefs::UiPrefs::load(&prefs_path);
     let (rgba, width, height) = tray::icon_rgba();
     let viewport = egui::ViewportBuilder::default()
         .with_title("DualSense Emulator")
-        .with_inner_size([1040.0, 800.0])
-        .with_resizable(false)
+        .with_inner_size(ui_prefs.effective_window_size())
+        .with_min_inner_size(prefs::MIN_WINDOW_SIZE)
+        .with_resizable(true)
         .with_visible(!tray_only)
         .with_icon(egui::IconData {
             rgba,
@@ -69,6 +73,6 @@ fn main() -> eframe::Result {
             viewport,
             ..Default::default()
         },
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, lock)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, lock, ui_prefs, prefs_path)))),
     )
 }

@@ -1,25 +1,49 @@
-//! A vector gamepad (DualSense or Xbox 360) drawn on a 260x170 canvas: white shaded shell, soft shadow,
-//! glossy buttons, sticks whose rubber caps follow the input. Pressed buttons light up.
+//! Photorealistic PS5 DualSense & Xbox Series X|S controller renderer (3:2 canvas) with
+//! pixel-aligned live overlays: glowing lightbar, 5 player LEDs, pressed button blooms,
+//! analog trigger glows, moving thumbstick displacement caps, and rumble aura.
 
 use eframe::egui::{
-    self, epaint::CubicBezierShape, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense,
-    Shape, Stroke, StrokeKind, Vec2,
+    self, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
 
-pub const CANVAS: Vec2 = Vec2::new(260.0, 170.0);
-const ACCENT: Color32 = Color32::from_rgb(0x4F, 0xB7, 0xD6);
-const SHELL_EDGE: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xB0);
-const DARK: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x25);
-const KEY: Color32 = Color32::from_rgb(0x2E, 0x32, 0x3B);
-const KEY_EDGE: Color32 = Color32::from_rgb(0x4C, 0x52, 0x5F);
-const PALE_KEY: Color32 = Color32::from_rgb(0xCF, 0xD3, 0xDB);
-const LABEL_OFF: Color32 = Color32::from_rgb(0xB4, 0xBA, 0xC6);
-const LABEL_ON: Color32 = Color32::from_rgb(0x12, 0x14, 0x1A);
+pub const CANVAS: Vec2 = Vec2::new(282.0, 188.0);
 
-// the DualSense has a wide body with a black centre panel; the 360 pad has rounder grips
-const DS_BODY: &str = "M 38,26 C 38,18 55,17 75,17 L 185,17 C 205,17 222,18 222,26 C 238,72 256,132 240,156 C 228,172 198,168 188,144 L 178,124 L 82,124 L 72,144 C 62,168 32,172 20,156 C 4,132 22,72 38,26 Z";
-const XBOX_BODY: &str = "M 52,14 C 52,5 66,4 90,4 L 170,4 C 194,4 208,5 208,14 C 232,28 256,70 252,112 C 250,140 238,164 224,166 C 210,168 198,150 188,130 C 184,122 178,119 168,119 L 92,119 C 82,119 76,122 72,130 C 62,150 50,168 36,166 C 22,164 10,140 8,112 C 4,70 28,28 52,14 Z";
-const DS_PANEL: &str = "M 94,18 L 166,18 C 171,50 170,96 165,123 L 95,123 C 90,96 89,50 94,18 Z";
+const DS_PNG: &[u8] = include_bytes!("../assets/pad_dualsense.png");
+const XBOX_PNG: &[u8] = include_bytes!("../assets/pad_xbox.png");
+
+const PS_BLUE: Color32 = Color32::from_rgb(0x4F, 0x9D, 0xFF);
+const XBOX_GREEN: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x84);
+const GREEN: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x84);
+const RED: Color32 = Color32::from_rgb(0xF0, 0x56, 0x5B);
+const AMBER: Color32 = Color32::from_rgb(0xF5, 0xC5, 0x31);
+const BLUE: Color32 = Color32::from_rgb(0x52, 0x9C, 0xFF);
+const VIOLET: Color32 = Color32::from_rgb(0xD2, 0x7E, 0xE6);
+
+pub struct PadTextures {
+    dualsense: egui::TextureHandle,
+    xbox: egui::TextureHandle,
+}
+
+impl PadTextures {
+    pub fn load(ctx: &egui::Context) -> Self {
+        Self {
+            dualsense: load_png(ctx, "pad_dualsense", DS_PNG),
+            xbox: load_png(ctx, "pad_xbox", XBOX_PNG),
+        }
+    }
+}
+
+fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let img = image::load_from_memory(bytes)
+        .expect("embedded controller PNG is valid")
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    ctx.load_texture(
+        name,
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img.into_raw()),
+        egui::TextureOptions::LINEAR,
+    )
+}
 
 /// Blends towards white (`t` 0..1).
 fn lit(c: Color32, t: f32) -> Color32 {
@@ -27,10 +51,16 @@ fn lit(c: Color32, t: f32) -> Color32 {
     Color32::from_rgb(m(c.r()), m(c.g()), m(c.b()))
 }
 
-/// Scales the channels (`k` < 1 darkens).
-fn shade(c: Color32, k: f32) -> Color32 {
-    let m = |v: u8| (f32::from(v) * k) as u8;
-    Color32::from_rgb(m(c.r()), m(c.g()), m(c.b()))
+/// Converts an Xbox 360 signed axis (`-32768..=32767`, Y+ = up) into `0..=255` canvas space (128 = centre).
+pub fn x360_axis_to_u8(v: i16, invert_y: bool) -> u8 {
+    let signed = if invert_y {
+        -i32::from(v)
+    } else {
+        i32::from(v)
+    };
+    (f64::from(signed) / 32768.0 * 128.0 + 128.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// What to draw: the pad kind and the live input. Sticks are raw 0-255 (centre 128); triggers 0-255.
@@ -41,506 +71,287 @@ pub struct PadInput<'a> {
     pub r2: u8,
     pub left: (u8, u8),
     pub right: (u8, u8),
+    pub lightbar: Option<Color32>,
+    pub player_leds: Option<u8>,
+    pub rumbling: bool,
 }
 
-/// Flattens an SVG-style path made of absolute M / L / C / Z commands into a polygon.
-fn path(d: &str) -> Vec<[f32; 2]> {
-    let mut pts: Vec<[f32; 2]> = Vec::new();
-    let mut nums = Vec::new();
-    let mut cmd = ' ';
-    let mut cur = [0.0f32; 2];
-    let flush = |cmd: char, nums: &mut Vec<f32>, pts: &mut Vec<[f32; 2]>, cur: &mut [f32; 2]| {
-        match cmd {
-            'M' | 'L' if nums.len() >= 2 => {
-                *cur = [nums[0], nums[1]];
-                pts.push(*cur);
-            }
-            'C' if nums.len() >= 6 => {
-                let p = |i: usize| Pos2::new(nums[i], nums[i + 1]);
-                let bez = CubicBezierShape::from_points_stroke(
-                    [Pos2::new(cur[0], cur[1]), p(0), p(2), p(4)],
-                    false,
-                    Color32::TRANSPARENT,
-                    Stroke::NONE,
-                );
-                pts.extend(
-                    bez.flatten(Some(0.2))
-                        .into_iter()
-                        .skip(1)
-                        .map(|q| [q.x, q.y]),
-                );
-                *cur = [nums[4], nums[5]];
-            }
-            _ => {}
-        }
-        nums.clear();
-    };
-    let mut buf = String::new();
-    for ch in d.chars().chain(std::iter::once(' ')) {
-        if ch.is_ascii_digit() || ch == '.' || ch == '-' {
-            buf.push(ch);
-            continue;
-        }
-        if !buf.is_empty() {
-            nums.push(buf.parse().unwrap_or(0.0));
-            buf.clear();
-        }
-        if ch.is_ascii_alphabetic() {
-            flush(cmd, &mut nums, &mut pts, &mut cur);
-            cmd = ch;
-        }
-    }
-    flush(cmd, &mut nums, &mut pts, &mut cur);
-    pts
-}
-
-pub fn show(ui: &mut egui::Ui, scale: f32, input: &PadInput) {
-    let (rect, _) = ui.allocate_exact_size(CANVAS * scale, Sense::hover());
+pub fn show(ui: &mut egui::Ui, textures: &PadTextures, scale: f32, input: &PadInput) {
+    let size = CANVAS * scale;
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
-    let at = |x: f32, y: f32| rect.min + Vec2::new(x, y) * scale;
-    let poly = |d: &str| -> Vec<Pos2> { path(d).into_iter().map(|[x, y]| at(x, y)).collect() };
+    let pt = |nx: f32, ny: f32| egui::pos2(rect.min.x + nx * size.x, rect.min.y + ny * size.y);
     let xbox = input.xbox;
+    let accent = if xbox { XBOX_GREEN } else { PS_BLUE };
+    let bar_col = input.lightbar.unwrap_or(PS_BLUE);
 
-    // shell: soft shadow, rim, face, then light from above (smoothly darker towards the grips).
-    // The outline is concave at the grip notch, so it is filled as a fan from a point inside it.
-    let body = poly(if xbox { XBOX_BODY } else { DS_BODY });
-    let mid = (body.iter().fold(Vec2::ZERO, |a, p| a + p.to_vec2()) / body.len() as f32).to_pos2();
-    let moved = |k: f32, dy: f32| -> Vec<Pos2> {
-        body.iter()
-            .map(|p| mid + (*p - mid) * k + Vec2::new(0.0, dy * scale))
-            .collect()
-    };
-    let fan = |pts: &[Pos2], c: Color32, clip: Rect| {
-        let mut m = egui::Mesh::default();
-        m.colored_vertex(at(130.0, 64.0), c);
-        for p in pts {
-            m.colored_vertex(*p, c);
+    // 1. Subtle rumble aura behind the controller silhouette
+    if input.rumbling {
+        let t = ui.input(|i| i.time) as f32;
+        let pulse = 0.65 + 0.35 * (t * 18.0).sin();
+        let aura_col = if xbox { XBOX_GREEN } else { bar_col };
+        let alpha = (34.0 * pulse) as u8;
+        for (cx, cy, r) in [(0.26, 0.62, 0.25), (0.74, 0.62, 0.25), (0.50, 0.38, 0.30)] {
+            painter.circle_filled(
+                pt(cx, cy),
+                r * size.x,
+                Color32::from_rgba_unmultiplied(aura_col.r(), aura_col.g(), aura_col.b(), alpha),
+            );
         }
-        let n = pts.len() as u32;
-        for i in 1..n {
-            m.add_triangle(0, i, i + 1);
-        }
-        m.add_triangle(0, n, 1);
-        painter.with_clip_rect(clip).add(m);
-    };
-    let fill = |pts: Vec<Pos2>, c: Color32, s: Stroke| {
-        painter.add(Shape::convex_polygon(pts, c, s));
-    };
-    for (d, a) in [(7.0, 10u8), (5.0, 14), (3.0, 18)] {
-        fan(&moved(1.0, d), Color32::from_black_alpha(a), rect);
     }
-    fan(&body, SHELL_EDGE, rect);
-    let face = moved(0.978, -0.8);
-    // one opaque mesh, lit from above: vertex colour follows height, so there are no seams
-    let lit_by_y = |y: f32| {
-        let t = ((y - rect.min.y) / (CANVAS.y * scale)).clamp(0.0, 1.0);
-        let (top, low) = (
-            Color32::from_rgb(0xF1, 0xF3, 0xF6),
-            Color32::from_rgb(0xB4, 0xBA, 0xC4),
-        );
-        let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
-        Color32::from_rgb(
-            m(top.r(), low.r()),
-            m(top.g(), low.g()),
-            m(top.b(), low.b()),
+
+    // 2. Render photorealistic studio controller PNG
+    let tex = if xbox {
+        &textures.xbox
+    } else {
+        &textures.dualsense
+    };
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+
+    // 3. Analog trigger glow bars along top shoulder edges
+    let trigger_overlay = |nx: f32, ny: f32, nw: f32, pull: u8, label: &str| {
+        let ratio = f32::from(pull) / 255.0;
+        let bar = Rect::from_center_size(pt(nx, ny), Vec2::new(nw * size.x, 4.5 * scale));
+        if ratio > 0.01 {
+            painter.rect_filled(
+                bar.expand(2.5 * scale),
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    (90.0 * ratio) as u8,
+                ),
+            );
+            let fill_w = bar.width() * ratio;
+            let fill_r = Rect::from_center_size(bar.center(), Vec2::new(fill_w, bar.height()));
+            painter.rect_filled(fill_r, CornerRadius::same(3), lit(accent, 0.2));
+        }
+        ui.interact(
+            bar.expand(6.0),
+            ui.scope_id().with((xbox, label)),
+            Sense::hover(),
         )
+        .on_hover_text(label);
     };
-    let mut m = egui::Mesh::default();
-    let centre = at(130.0, 64.0);
-    m.colored_vertex(centre, lit_by_y(centre.y));
-    for p in &face {
-        m.colored_vertex(*p, lit_by_y(p.y));
-    }
-    let n = face.len() as u32;
-    for i in 1..n {
-        m.add_triangle(0, i, i + 1);
-    }
-    m.add_triangle(0, n, 1);
-    painter.add(m);
-    if !xbox {
-        fill(poly(DS_PANEL), DARK, Stroke::new(1.0, KEY));
-        // the light bar: a U of light under the touchpad
-        let u = vec![
-            at(97.0, 30.0),
-            at(97.0, 57.0),
-            at(163.0, 57.0),
-            at(163.0, 30.0),
+
+    // 4. Button press highlight helpers
+    let circle_hot = |key: &str, nx: f32, ny: f32, nr: f32, col: Color32| {
+        let c = pt(nx, ny);
+        let r = nr * size.x;
+        if (input.pressed)(key) {
+            painter.circle_filled(
+                c,
+                r * 1.45,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 85),
+            );
+            painter.circle_filled(
+                c,
+                r * 0.92,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 145),
+            );
+            painter.circle_stroke(c, r * 1.02, Stroke::new(1.8 * scale, lit(col, 0.45)));
+        }
+        ui.interact(
+            Rect::from_center_size(c, Vec2::splat(r * 2.2)),
+            ui.scope_id().with((xbox, key)),
+            Sense::hover(),
+        )
+        .on_hover_text(spaced(key));
+    };
+
+    let pill_hot = |key: &str, nx: f32, ny: f32, nw: f32, nh: f32, col: Color32| {
+        let r = Rect::from_center_size(pt(nx, ny), Vec2::new(nw * size.x, nh * size.y));
+        let rr = CornerRadius::same((r.width().min(r.height()) * 0.45) as u8);
+        if (input.pressed)(key) {
+            painter.rect_filled(
+                r.expand(2.5 * scale),
+                rr,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90),
+            );
+            painter.rect(
+                r,
+                rr,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 155),
+                Stroke::new(1.5 * scale, lit(col, 0.45)),
+                StrokeKind::Inside,
+            );
+        }
+        ui.interact(
+            r.expand(3.0),
+            ui.scope_id().with((xbox, key)),
+            Sense::hover(),
+        )
+        .on_hover_text(spaced(key));
+    };
+
+    // 5. Controller-specific overlays
+    let (left_stick, right_stick) = if xbox {
+        trigger_overlay(0.285, 0.048, 0.135, input.l2, "LT");
+        trigger_overlay(0.715, 0.048, 0.135, input.r2, "RT");
+        pill_hot("LeftShoulder", 0.288, 0.098, 0.145, 0.045, accent);
+        pill_hot("RightShoulder", 0.712, 0.098, 0.145, 0.045, accent);
+
+        circle_hot("Guide", 0.498, 0.190, 0.036, XBOX_GREEN);
+        circle_hot("Back", 0.438, 0.312, 0.024, accent);
+        circle_hot("Start", 0.562, 0.312, 0.024, accent);
+        pill_hot("Share", 0.499, 0.382, 0.052, 0.036, accent);
+
+        circle_hot("DpadUp", 0.391, 0.468, 0.026, accent);
+        circle_hot("DpadDown", 0.391, 0.598, 0.026, accent);
+        circle_hot("DpadLeft", 0.347, 0.533, 0.026, accent);
+        circle_hot("DpadRight", 0.435, 0.533, 0.026, accent);
+
+        circle_hot("Y", 0.716, 0.232, 0.034, AMBER);
+        circle_hot("B", 0.775, 0.316, 0.034, RED);
+        circle_hot("A", 0.716, 0.402, 0.034, GREEN);
+        circle_hot("X", 0.656, 0.316, 0.034, BLUE);
+
+        ((0.282, 0.312, 0.047), (0.605, 0.515, 0.047))
+    } else {
+        // Live DualSense lightbar tracing the exact touchpad groove
+        let bar_u = vec![
+            pt(0.326, 0.118),
+            pt(0.351, 0.326),
+            pt(0.376, 0.358),
+            pt(0.624, 0.358),
+            pt(0.649, 0.326),
+            pt(0.674, 0.118),
         ];
         painter.add(Shape::line(
-            u.clone(),
-            Stroke::new(4.0 * scale, ACCENT.gamma_multiply(0.18)),
+            bar_u.clone(),
+            Stroke::new(5.2 * scale, bar_col.gamma_multiply(0.22)),
         ));
-        painter.add(Shape::line(u, Stroke::new(1.4 * scale, ACCENT)));
-    }
-
-    // shoulders: dark glossy trigger caps on the outer corners (fill with pull), bumper keys just inside
-    let cap = |geom: &str, pull: u8, label: &str, lx: f32| {
-        let pts = poly(geom);
-        painter.add(Shape::convex_polygon(
-            pts.clone(),
-            KEY,
-            Stroke::new(1.0, KEY_EDGE),
+        painter.add(Shape::line(
+            bar_u.clone(),
+            Stroke::new(2.6 * scale, bar_col.gamma_multiply(0.55)),
         ));
-        painter.add(Shape::convex_polygon(
-            pts,
-            ACCENT.gamma_multiply(f32::from(pull) / 255.0),
-            Stroke::NONE,
+        painter.add(Shape::line(
+            bar_u,
+            Stroke::new(1.25 * scale, lit(bar_col, 0.35)),
         ));
-        painter.text(
-            at(lx, 6.0),
-            Align2::LEFT_TOP,
-            label,
-            FontId::proportional(6.0 * scale),
-            LABEL_OFF,
-        );
-    };
-    cap(
-        "M 30,27 C 30,12 40,4 54,4 L 60,4 C 63,4 64,6 64,9 L 64,16 C 52,16 42,20 37,28 Z",
-        input.l2,
-        if xbox { "LT" } else { "L2" },
-        41.0,
-    );
-    cap("M 230,27 C 230,12 220,4 206,4 L 200,4 C 197,4 196,6 196,9 L 196,16 C 208,16 218,20 223,28 Z", input.r2, if xbox { "RT" } else { "R2" }, 199.0);
 
-    // a key: a dark (or pale) key, with a coloured symbol when it has a colour
-    let part = |key: &str,
-                x: f32,
-                y: f32,
-                w: f32,
-                h: f32,
-                r: f32,
-                label: Option<&str>,
-                font: f32,
-                colour: Option<Color32>,
-                base: Color32| {
-        let r_ = Rect::from_min_size(at(x, y), Vec2::new(w, h) * scale);
-        let on = (input.pressed)(key);
-        let fill = if on {
-            colour.map_or(ACCENT, |c| lit(c, 0.3))
-        } else {
-            base
-        };
-        let edge = colour.map_or(KEY_EDGE, |c| shade(c, 0.7));
-        let rr = CornerRadius::same((r * scale) as u8);
-        if on {
-            painter.rect_stroke(
-                r_.expand(1.5 * scale),
-                CornerRadius::same(((r + 1.5) * scale) as u8),
-                Stroke::new(
-                    2.0 * scale,
-                    Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 110),
-                ),
-                StrokeKind::Outside,
-            );
-        }
-        painter.rect(r_, rr, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
-        let gloss = Color32::from_white_alpha(if base == PALE_KEY { 90 } else { 46 });
-        if r * 2.0 >= w {
-            painter.circle_filled(
-                r_.center() + Vec2::new(-0.2 * w, -0.24 * h) * scale,
-                0.17 * w * scale,
-                gloss,
-            );
-        } else {
-            let inset = Vec2::new(r * 0.6 * scale, 1.3 * scale);
-            painter.line_segment(
-                [
-                    r_.left_top() + inset,
-                    r_.right_top() + Vec2::new(-inset.x, inset.y),
-                ],
-                Stroke::new(1.0, gloss),
-            );
-        }
-        if let Some(l) = label {
-            let pale = base == PALE_KEY;
-            let ink = if on {
-                LABEL_ON
-            } else {
-                colour.unwrap_or(if pale { LABEL_ON } else { LABEL_OFF })
-            };
-            painter.text(
-                r_.center(),
-                Align2::CENTER_CENTER,
-                l,
-                FontId::proportional(font * scale),
-                ink,
-            );
-        }
-        ui.interact(r_, ui.scope_id().with((xbox, key)), Sense::hover())
-            .on_hover_text(spaced(key));
-    };
-    let bumper = |key: &str, x: f32, label: &str| {
-        part(key, x, 7.0, 24.0, 12.0, 4.0, Some(label), 7.0, None, KEY);
-    };
-    bumper(
-        if xbox { "LeftShoulder" } else { "L1" },
-        68.0,
-        if xbox { "LB" } else { "L1" },
-    );
-    bumper(
-        if xbox { "RightShoulder" } else { "R1" },
-        168.0,
-        if xbox { "RB" } else { "R1" },
-    );
+        // Touchpad press glow
+        pill_hot("Touchpad", 0.500, 0.226, 0.300, 0.225, bar_col);
 
-    let dpad = |cx: f32, cy: f32| {
-        if xbox {
-            painter.circle_filled(at(cx, cy), 20.0 * scale, DARK);
-        }
-        let base = KEY;
-        for (key, dx, dy, arrow) in [
-            ("DpadUp", -7.0, -21.0, "▲"),
-            ("DpadDown", -7.0, 7.0, "▼"),
-            ("DpadLeft", -21.0, -7.0, "◀"),
-            ("DpadRight", 7.0, -7.0, "▶"),
-        ] {
-            part(
-                key,
-                cx + dx,
-                cy + dy,
-                14.0,
-                14.0,
-                3.0,
-                Some(arrow),
-                7.0,
-                None,
-                base,
-            );
-        }
-    };
-    let (green, red, amber, blue, violet) = (
-        Color32::from_rgb(0x4C, 0xC3, 0x8A),
-        Color32::from_rgb(0xE5, 0x48, 0x4D),
-        Color32::from_rgb(0xF2, 0xC7, 0x2E),
-        Color32::from_rgb(0x4F, 0x9F, 0xE0),
-        Color32::from_rgb(0xC9, 0x7B, 0xD6),
-    );
-    let (left_c, right_c) = if xbox {
-        dpad(99.0, 85.0);
-        part(
-            "Back",
-            108.0,
-            41.0,
-            10.0,
-            10.0,
-            5.0,
-            Some("◀"),
-            5.0,
-            None,
-            PALE_KEY,
-        );
-        part(
-            "Start",
-            144.0,
-            41.0,
-            10.0,
-            10.0,
-            5.0,
-            Some("▶"),
-            5.0,
-            None,
-            PALE_KEY,
-        );
-        part(
-            "Share", 125.0, 56.0, 12.0, 6.0, 3.0, None, 0.0, None, PALE_KEY,
-        );
-        part(
-            "Guide",
-            121.0,
-            12.0,
-            20.0,
-            20.0,
-            10.0,
-            Some("✕"),
-            10.0,
-            None,
-            DARK,
-        );
-        part(
-            "Y",
-            185.0,
-            22.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("Y"),
-            10.0,
-            Some(amber),
-            KEY,
-        );
-        part(
-            "B",
-            202.0,
-            38.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("B"),
-            10.0,
-            Some(red),
-            KEY,
-        );
-        part(
-            "A",
-            185.0,
-            54.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("A"),
-            10.0,
-            Some(green),
-            KEY,
-        );
-        part(
-            "X",
-            169.0,
-            38.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("X"),
-            10.0,
-            Some(blue),
-            KEY,
-        );
-        ((68.0, 46.0), (164.0, 83.0))
-    } else {
-        dpad(62.0, 66.0);
-        // touchpad: dark glass with a sheen
-        part(
-            "Touchpad",
-            100.0,
-            28.0,
-            60.0,
-            26.0,
-            6.0,
-            None,
-            0.0,
-            None,
-            Color32::from_rgb(0x26, 0x2A, 0x33),
-        );
-        part("Create", 86.0, 32.0, 6.0, 12.0, 3.0, None, 0.0, None, KEY);
-        part("Options", 168.0, 32.0, 6.0, 12.0, 3.0, None, 0.0, None, KEY);
-        part(
-            "Ps",
-            123.0,
-            66.0,
-            14.0,
-            14.0,
-            7.0,
-            Some("PS"),
-            5.0,
-            None,
-            KEY,
-        );
-        part("Mute", 124.0, 86.0, 12.0, 5.0, 2.0, None, 0.0, None, KEY);
-        part(
-            "Triangle",
-            193.0,
-            42.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("△"),
-            10.0,
-            Some(green),
-            KEY,
-        );
-        part(
-            "Circle",
-            211.0,
-            60.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("○"),
-            10.0,
-            Some(red),
-            KEY,
-        );
-        part(
-            "Cross",
-            193.0,
-            78.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("✕"),
-            10.0,
-            Some(Color32::from_rgb(0x5B, 0x8D, 0xEF)),
-            KEY,
-        );
-        part(
-            "Square",
-            175.0,
-            60.0,
-            18.0,
-            18.0,
-            9.0,
-            Some("□"),
-            10.0,
-            Some(violet),
-            KEY,
-        );
-        ((98.0, 104.0), (162.0, 104.0))
-    };
-
-    // sticks: a recessed well and a rubber cap that follows the input; the rim lights on L3/R3
-    for (key, (cx, cy), (sx, sy)) in [
-        (if xbox { "LeftThumb" } else { "L3" }, left_c, input.left),
-        (if xbox { "RightThumb" } else { "R3" }, right_c, input.right),
-    ] {
-        let well = at(cx, cy);
-        let pressed = (input.pressed)(key);
-        painter.circle_filled(
-            well,
-            21.5 * scale,
-            Color32::from_black_alpha(if xbox { 24 } else { 46 }),
-        );
-        painter.circle(
-            well,
-            19.0 * scale,
-            if xbox {
-                Color32::from_rgb(0xF4, 0xF5, 0xF8)
-            } else {
-                shade(KEY, 0.8)
-            },
-            Stroke::new(
-                if pressed { 2.0 } else { 1.0 },
-                if pressed {
-                    ACCENT
-                } else if xbox {
-                    SHELL_EDGE
+        // 5 Player LED micro-dots just beneath the touchpad groove
+        if let Some(mask) = input.player_leds {
+            for i in 0..5u8 {
+                let nx = 0.452 + f32::from(i) * 0.024;
+                let pos = pt(nx, 0.369);
+                if (mask & (1 << i)) != 0 {
+                    painter.circle_filled(pos, 2.6 * scale, PS_BLUE.gamma_multiply(0.45));
+                    painter.circle_filled(pos, 1.2 * scale, Color32::from_rgb(0xF0, 0xF7, 0xFF));
                 } else {
-                    KEY_EDGE
-                },
-            ),
-        );
-        // +-9px of travel
-        let dx = (f32::from(sx) - 128.0) / 128.0 * 9.0;
-        let dy = (f32::from(sy) - 128.0) / 128.0 * 9.0;
-        let cap = at(cx + dx, cy + dy);
-        painter.circle_filled(
-            cap + Vec2::new(0.0, 1.5 * scale),
-            12.5 * scale,
-            Color32::from_black_alpha(70),
-        );
-        painter.circle(cap, 12.0 * scale, DARK, Stroke::new(1.0, KEY_EDGE));
-        for r in [9.0, 6.0] {
+                    painter.circle_filled(pos, 0.9 * scale, Color32::from_white_alpha(26));
+                }
+            }
+        }
+
+        trigger_overlay(0.242, 0.044, 0.105, input.l2, "L2");
+        trigger_overlay(0.758, 0.044, 0.105, input.r2, "R2");
+        pill_hot("L1", 0.242, 0.088, 0.115, 0.042, accent);
+        pill_hot("R1", 0.758, 0.088, 0.115, 0.042, accent);
+
+        pill_hot("Create", 0.300, 0.172, 0.028, 0.068, accent);
+        pill_hot("Options", 0.699, 0.172, 0.028, 0.068, accent);
+        circle_hot("Ps", 0.500, 0.480, 0.030, accent);
+        pill_hot("Mute", 0.500, 0.553, 0.044, 0.020, AMBER);
+
+        circle_hot("DpadUp", 0.234, 0.242, 0.028, accent);
+        circle_hot("DpadDown", 0.234, 0.372, 0.028, accent);
+        circle_hot("DpadLeft", 0.186, 0.307, 0.028, accent);
+        circle_hot("DpadRight", 0.281, 0.307, 0.028, accent);
+
+        circle_hot("Triangle", 0.766, 0.215, 0.033, GREEN);
+        circle_hot("Circle", 0.826, 0.308, 0.033, RED);
+        circle_hot("Cross", 0.766, 0.402, 0.033, BLUE);
+        circle_hot("Square", 0.705, 0.308, 0.033, VIOLET);
+
+        ((0.362, 0.483, 0.046), (0.635, 0.483, 0.046))
+    };
+
+    // 6. Live analog thumbstick overlays (idle preserves crisp studio render; movement slides sculpted cap + glow)
+    for (key, (nx, ny, cap_nr), (sx, sy)) in [
+        (
+            if xbox { "LeftThumb" } else { "L3" },
+            left_stick,
+            input.left,
+        ),
+        (
+            if xbox { "RightThumb" } else { "R3" },
+            right_stick,
+            input.right,
+        ),
+    ] {
+        let well = pt(nx, ny);
+        let cap_r = cap_nr * size.x;
+        let pressed = (input.pressed)(key);
+        let dx_n = (f32::from(sx) - 128.0) / 128.0;
+        let dy_n = (f32::from(sy) - 128.0) / 128.0;
+        let mag = dx_n.hypot(dy_n);
+
+        if pressed {
+            painter.circle_filled(
+                well,
+                cap_r * 1.45,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65),
+            );
             painter.circle_stroke(
-                cap,
-                r * scale,
-                Stroke::new(0.7, Color32::from_white_alpha(26)),
+                well,
+                cap_r * 1.32,
+                Stroke::new(1.8 * scale, lit(accent, 0.35)),
             );
         }
-        painter.circle_filled(
-            cap + Vec2::new(-3.5, -4.5) * scale,
-            2.6 * scale,
-            Color32::from_white_alpha(30),
-        );
+
+        if mag > 0.04 {
+            // Mask static centered thumbstick with dark recessed socket and draw sliding sculpted cap
+            painter.circle_filled(well, cap_r * 1.18, Color32::from_rgb(0x13, 0x16, 0x1E));
+            painter.circle_stroke(
+                well,
+                cap_r * 1.18,
+                Stroke::new(
+                    1.0 * scale,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
+                ),
+            );
+            let travel = cap_r * 0.78;
+            let cap = well + Vec2::new(dx_n * travel, dy_n * travel);
+            painter.circle_filled(
+                cap + Vec2::new(0.0, 1.5 * scale),
+                cap_r * 1.04,
+                Color32::from_black_alpha(120),
+            );
+            painter.circle(
+                cap,
+                cap_r,
+                Color32::from_rgb(0x28, 0x2D, 0x3A),
+                Stroke::new(
+                    1.2 * scale,
+                    if pressed { lit(accent, 0.35) } else { accent },
+                ),
+            );
+            painter.circle(
+                cap,
+                cap_r * 0.72,
+                Color32::from_rgb(0x18, 0x1B, 0x24),
+                Stroke::new(0.8 * scale, Color32::from_white_alpha(32)),
+            );
+            // Tiny crisp direction indicator dot on rim
+            painter.circle_filled(
+                cap + Vec2::new(dx_n, dy_n) * (cap_r * 0.55),
+                1.6 * scale,
+                lit(accent, 0.4),
+            );
+        }
+
         ui.interact(
-            Rect::from_center_size(well, Vec2::splat(38.0 * scale)),
+            Rect::from_center_size(well, Vec2::splat(cap_r * 2.6)),
             ui.scope_id().with((xbox, key)),
             Sense::hover(),
         )
@@ -571,13 +382,22 @@ mod tests {
     }
 
     #[test]
-    fn path_flattens_lines_and_curves() {
-        assert_eq!(
-            path("M 0,0 L 10,0 L 10,10 Z"),
-            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]
-        );
-        let curve = path("M 0,0 C 0,10 10,10 10,0");
-        assert!(curve.len() > 3);
-        assert_eq!(curve.last(), Some(&[10.0, 0.0]));
+    fn x360_axis_converts_extremes_and_center() {
+        assert_eq!(x360_axis_to_u8(-32768, false), 0);
+        assert_eq!(x360_axis_to_u8(0, false), 128);
+        assert_eq!(x360_axis_to_u8(32767, false), 255);
+
+        assert_eq!(x360_axis_to_u8(-32768, true), 255);
+        assert_eq!(x360_axis_to_u8(0, true), 128);
+        assert_eq!(x360_axis_to_u8(32767, true), 0);
+    }
+
+    #[test]
+    fn embedded_controller_pngs_decode() {
+        for bytes in [DS_PNG, XBOX_PNG] {
+            let img = image::load_from_memory(bytes).expect("valid embedded controller PNG");
+            assert_eq!(img.width(), 600);
+            assert_eq!(img.height(), 400);
+        }
     }
 }
